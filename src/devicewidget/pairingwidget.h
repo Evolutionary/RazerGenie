@@ -24,6 +24,11 @@ public:
     static QString parsePidInput(const QString &text, const QString &selectedData = QString(), const QString &selectedText = QString());
 
 private:
+    static bool isKeyboardPid(const QString &pid);
+    void populateDeviceComboBox(bool hasMouse = false, bool hasKeyboard = false);
+    void updateInstructions(bool hasMouse = false, bool hasKeyboard = false);
+    void stopPendingRefresh();
+    void onRefreshTimerTimeout();
     QString selectedPid();
     void refreshPairedDevices();
     void pairDevice();
@@ -31,13 +36,24 @@ private:
     void unpairPid(const QString &pid);
 
     libopenrazer::Device *device = nullptr;
+    bool multiDeviceReceiver = false;
+    bool hasPairedMouse = false;
+    bool hasPairedKeyboard = false;
+    bool comboBoxInitialized = false;
+    bool lastComboHasMouse = false;
+    bool lastComboHasKeyboard = false;
     QComboBox *deviceComboBox = nullptr;
+    QLabel *instructionsLabel = nullptr;
     QLabel *statusLabel = nullptr;
     QLabel *pairedHintLabel = nullptr;
     QWidget *pairSection = nullptr;
     QWidget *pairedContainer = nullptr;
     QVBoxLayout *pairedListLayout = nullptr;
     QTimer *refreshTimer = nullptr;
+    int remainingRefreshChecks = 0;
+    int followUpRefreshIntervalMs = 4000;
+    QString pendingPairPid;
+    qsizetype lastPairedCount = 0;
 };
 
 #endif // PAIRINGWIDGET_H

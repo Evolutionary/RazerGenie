@@ -26,7 +26,7 @@ namespace {
 
 // Known wireless mouse PIDs compatible with Razer HyperPolling Wireless Dongle,
 // Mouse Dock Pro, and Mouse Dock V2 Pro. Users may also enter any custom 16-bit hex PID.
-const QVector<QPair<QString, QString>> &compatibleWirelessDevices()
+const QVector<QPair<QString, QString>> &compatibleWirelessMice()
 {
     static const QVector<QPair<QString, QString>> devices = {
         { QStringLiteral("Razer Basilisk V3 Pro"), QStringLiteral("0x00AB") },
@@ -50,9 +50,29 @@ const QVector<QPair<QString, QString>> &compatibleWirelessDevices()
     return devices;
 }
 
+// Known Razer HyperSpeed Multi-Device wireless keyboard PIDs (Slot 1).
+const QVector<QPair<QString, QString>> &compatibleWirelessKeyboards()
+{
+    static const QVector<QPair<QString, QString>> devices = {
+        { QStringLiteral("Razer BlackWidow V3 Mini HyperSpeed"), QStringLiteral("0x0271") },
+        { QStringLiteral("Razer BlackWidow V3 Pro"), QStringLiteral("0x025C") },
+        { QStringLiteral("Razer BlackWidow V4 Low-Profile Tenkeyless HyperSpeed"), QStringLiteral("0x02D2") },
+        { QStringLiteral("Razer BlackWidow V4 Mini HyperSpeed"), QStringLiteral("0x02BA") },
+        { QStringLiteral("Razer BlackWidow V4 Tenkeyless HyperSpeed"), QStringLiteral("0x02D5") },
+        { QStringLiteral("Razer DeathStalker V2 Pro"), QStringLiteral("0x0290") },
+        { QStringLiteral("Razer DeathStalker V2 Pro Tenkeyless"), QStringLiteral("0x0296") },
+    };
+    return devices;
+}
+
 QString formatDeviceLabel(const QString &pid)
 {
-    for (const auto &entry : compatibleWirelessDevices()) {
+    for (const auto &entry : compatibleWirelessMice()) {
+        if (entry.second.compare(pid, Qt::CaseInsensitive) == 0) {
+            return QStringLiteral("%1 (%2)").arg(entry.first, entry.second);
+        }
+    }
+    for (const auto &entry : compatibleWirelessKeyboards()) {
         if (entry.second.compare(pid, Qt::CaseInsensitive) == 0) {
             return QStringLiteral("%1 (%2)").arg(entry.first, entry.second);
         }
@@ -66,6 +86,15 @@ PairingWidget::PairingWidget(libopenrazer::Device *device)
     : QWidget()
 {
     this->device = device;
+
+    multiDeviceReceiver = device->hasFeature("hyperpolling_multi_device");
+    if (!multiDeviceReceiver) {
+        try {
+            multiDeviceReceiver = device->getDeviceName().compare(QStringLiteral("Razer Mouse Dock V2 Pro"), Qt::CaseInsensitive) == 0;
+        } catch (const libopenrazer::DBusException &e) {
+            qWarning("Failed to get device name");
+        }
+    }
 
     const bool canListPaired = device->hasFeature("hyperpolling_paired_devices");
     auto *verticalLayout = new QVBoxLayout(this);
@@ -105,7 +134,7 @@ PairingWidget::PairingWidget(libopenrazer::Device *device)
 
         refreshTimer = new QTimer(this);
         refreshTimer->setSingleShot(true);
-        connect(refreshTimer, &QTimer::timeout, this, &PairingWidget::refreshPairedDevices);
+        connect(refreshTimer, &QTimer::timeout, this, &PairingWidget::onRefreshTimerTimeout);
     }
 
     pairSection = new QWidget(this);
@@ -119,10 +148,7 @@ PairingWidget::PairingWidget(libopenrazer::Device *device)
         pairSectionLayout->addWidget(separator);
     }
 
-    QLabel *instructionsLabel = new QLabel(
-            tr("Select a compatible wireless device or enter its 4-digit hex USB Product ID (for example, 0x00CD).\n\n"
-               "Before clicking Pair Device, put your wireless device into 2.4 GHz pairing mode (on supported mice, hold Left Click, Right Click, and Middle Click for 3-5 seconds until the indicator LED flashes rapidly)."),
-            pairSection);
+    instructionsLabel = new QLabel(pairSection);
     instructionsLabel->setWordWrap(true);
     instructionsLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     pairSectionLayout->addWidget(instructionsLabel);
@@ -133,12 +159,7 @@ PairingWidget::PairingWidget(libopenrazer::Device *device)
     deviceComboBox = new QComboBox(pairSection);
     deviceComboBox->setEditable(true);
     deviceComboBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    for (const auto &entry : compatibleWirelessDevices()) {
-        deviceComboBox->addItem(QStringLiteral("%1 (%2)").arg(entry.first, entry.second), entry.second);
-    }
-    if (deviceComboBox->lineEdit() != nullptr) {
-        deviceComboBox->lineEdit()->setPlaceholderText(QStringLiteral("0x00CD"));
-    }
+    populateDeviceComboBox();
 
     selectorHBox->addWidget(selectorLabel);
     selectorHBox->addWidget(deviceComboBox);
@@ -169,6 +190,8 @@ PairingWidget::PairingWidget(libopenrazer::Device *device)
 
     if (canListPaired) {
         refreshPairedDevices();
+    } else {
+        updateInstructions(false, false);
     }
 
     /* Spacer to bottom */
@@ -218,6 +241,110 @@ QString PairingWidget::parsePidInput(const QString &text, const QString &selecte
     return QStringLiteral("0x%1").arg(QString::number(value, 16).rightJustified(4, QLatin1Char('0')).toUpper());
 }
 
+bool PairingWidget::isKeyboardPid(const QString &pid)
+{
+    const QString normalized = parsePidInput(pid);
+    if (normalized.isEmpty()) {
+        return false;
+    }
+    bool ok = false;
+    const uint value = normalized.mid(2).toUInt(&ok, 16);
+    return ok && value >= 0x0200 && value <= 0x02FF;
+}
+
+void PairingWidget::populateDeviceComboBox(bool hasMouse, bool hasKeyboard)
+{
+    if (deviceComboBox->lineEdit() != nullptr) {
+        deviceComboBox->lineEdit()->setPlaceholderText(
+                (multiDeviceReceiver && hasMouse && !hasKeyboard)
+                        ? QStringLiteral("0x02D2")
+                        : QStringLiteral("0x00CD"));
+    }
+
+    if (comboBoxInitialized && hasMouse == lastComboHasMouse && hasKeyboard == lastComboHasKeyboard) {
+        return;
+    }
+
+    const int previousIndex = deviceComboBox->currentIndex();
+    const QString previousText = deviceComboBox->currentText();
+    const QString previousItemText = previousIndex >= 0 ? deviceComboBox->itemText(previousIndex) : QString();
+    const QString previousData = previousIndex >= 0 ? deviceComboBox->itemData(previousIndex).toString() : QString();
+
+    deviceComboBox->clear();
+
+    if (!multiDeviceReceiver || !hasMouse) {
+        for (const auto &entry : compatibleWirelessMice()) {
+            deviceComboBox->addItem(QStringLiteral("%1 (%2)").arg(entry.first, entry.second), entry.second);
+        }
+    }
+    if (multiDeviceReceiver && !hasKeyboard) {
+        for (const auto &entry : compatibleWirelessKeyboards()) {
+            deviceComboBox->addItem(QStringLiteral("%1 (%2)").arg(entry.first, entry.second), entry.second);
+        }
+    }
+
+    if (comboBoxInitialized) {
+        if (!previousData.isEmpty() && previousText == previousItemText) {
+            const int matchingIndex = deviceComboBox->findData(previousData);
+            if (matchingIndex >= 0) {
+                deviceComboBox->setCurrentIndex(matchingIndex);
+            }
+        } else if (!previousText.trimmed().isEmpty() && previousText != previousItemText) {
+            deviceComboBox->setEditText(previousText);
+        }
+    }
+
+    comboBoxInitialized = true;
+    lastComboHasMouse = hasMouse;
+    lastComboHasKeyboard = hasKeyboard;
+}
+
+void PairingWidget::updateInstructions(bool hasMouse, bool hasKeyboard)
+{
+    if (instructionsLabel == nullptr) {
+        return;
+    }
+    if (multiDeviceReceiver && hasMouse && !hasKeyboard) {
+        instructionsLabel->setText(tr("Select a compatible wireless keyboard or enter its 4-digit hex USB Product ID (for example, 0x02D2).\n\n"
+                                      "Unplug the keyboard's USB cable and original dongle, switch it to 2.4 GHz mode (indicator flashing white), "
+                                      "and click Pair Device. Discovery takes about 12-15 seconds."));
+    } else if (multiDeviceReceiver && !hasMouse && !hasKeyboard) {
+        instructionsLabel->setText(tr("Select a compatible wireless mouse or keyboard, or enter its 4-digit hex USB Product ID (for example, 0x00CD or 0x02D2).\n\n"
+                                      "For mice, hold Left Click, Right Click, and Middle Click for 3-5 seconds until the LED flashes rapidly. "
+                                      "For keyboards, unplug USB and the original dongle and switch to 2.4 GHz mode (discovery takes ~12-15 seconds)."));
+    } else {
+        instructionsLabel->setText(tr("Select a compatible wireless device or enter its 4-digit hex USB Product ID (for example, 0x00CD).\n\n"
+                                      "Before clicking Pair Device, put your wireless device into 2.4 GHz pairing mode (on supported mice, hold Left Click, "
+                                      "Right Click, and Middle Click for 3-5 seconds until the indicator LED flashes rapidly)."));
+    }
+}
+
+void PairingWidget::stopPendingRefresh()
+{
+    if (refreshTimer != nullptr) {
+        refreshTimer->stop();
+    }
+    remainingRefreshChecks = 0;
+    pendingPairPid.clear();
+}
+
+void PairingWidget::onRefreshTimerTimeout()
+{
+    if (remainingRefreshChecks > 0) {
+        --remainingRefreshChecks;
+    }
+    refreshPairedDevices();
+    if (remainingRefreshChecks > 0 && refreshTimer != nullptr) {
+        refreshTimer->start(followUpRefreshIntervalMs);
+    } else if (!pendingPairPid.isEmpty()) {
+        if (statusLabel != nullptr) {
+            statusLabel->setText(tr("Pairing for %1 has not completed yet. Click Refresh to check again.").arg(pendingPairPid));
+            statusLabel->setVisible(true);
+        }
+        pendingPairPid.clear();
+    }
+}
+
 void PairingWidget::refreshPairedDevices()
 {
     if (pairedListLayout == nullptr) {
@@ -250,17 +377,44 @@ void PairingWidget::refreshPairedDevices()
         return;
     }
 
+    const int maxSlots = multiDeviceReceiver ? 2 : 1;
+    bool hasMouse = false;
+    bool hasKeyboard = false;
+    for (const QString &rawPid : pairedPids) {
+        if (isKeyboardPid(rawPid)) {
+            hasKeyboard = true;
+        } else {
+            hasMouse = true;
+        }
+    }
+    hasPairedMouse = hasMouse;
+    hasPairedKeyboard = hasKeyboard;
+
     const bool hasPaired = !pairedPids.isEmpty();
+    const bool allSlotsFull = multiDeviceReceiver ? ((hasMouse && hasKeyboard) || pairedPids.size() >= maxSlots) : hasPaired;
+
+    populateDeviceComboBox(hasMouse, hasKeyboard);
+    updateInstructions(hasMouse, hasKeyboard);
+
     if (pairSection != nullptr) {
-        pairSection->setVisible(!hasPaired);
+        pairSection->setVisible(!allSlotsFull);
     }
     if (pairedHintLabel != nullptr) {
-        pairedHintLabel->setVisible(hasPaired);
+        if (multiDeviceReceiver) {
+            pairedHintLabel->setText(tr("All pairing slots are occupied. Unpair a device above to pair a different wireless peripheral."));
+        } else {
+            pairedHintLabel->setText(tr("Unpair the current device before pairing a different wireless peripheral."));
+        }
+        pairedHintLabel->setVisible(allSlotsFull);
     }
-    if (hasPaired && statusLabel != nullptr) {
-        statusLabel->clear();
-        statusLabel->setVisible(false);
+    if (allSlotsFull || pairedPids.size() > lastPairedCount) {
+        stopPendingRefresh();
+        if (statusLabel != nullptr) {
+            statusLabel->clear();
+            statusLabel->setVisible(false);
+        }
     }
+    lastPairedCount = pairedPids.size();
 
     if (!hasPaired) {
         auto *emptyLabel = new QLabel(tr("No wireless devices currently paired."), pairedContainer);
@@ -312,17 +466,42 @@ void PairingWidget::pairDevice()
         return;
     }
 
+    const bool isKbd = multiDeviceReceiver && isKeyboardPid(pid);
+    if (multiDeviceReceiver) {
+        if (isKbd && hasPairedKeyboard) {
+            util::showError(tr("A wireless keyboard is already paired. Unpair it before pairing another keyboard."));
+            return;
+        }
+        if (!isKbd && hasPairedMouse) {
+            util::showError(tr("A wireless mouse is already paired. Unpair it before pairing another mouse."));
+            return;
+        }
+    }
+
     try {
         device->setHyperPollingPair(pid);
-        statusLabel->setText(tr("Pairing initiated for %1. Keep your wireless device in pairing mode until it connects.").arg(pid));
-        statusLabel->setVisible(true);
-        if (refreshTimer != nullptr) {
-            refreshTimer->start(5000);
+        stopPendingRefresh();
+        if (isKbd) {
+            statusLabel->setText(tr("Scanning for wireless keyboard %1. Keep it unplugged in 2.4 GHz mode near the receiver (takes ~12-15 seconds).").arg(pid));
+            statusLabel->setVisible(true);
+            if (refreshTimer != nullptr) {
+                pendingPairPid = pid;
+                remainingRefreshChecks = 2;
+                followUpRefreshIntervalMs = 4000;
+                refreshTimer->start(13000);
+            }
+        } else {
+            statusLabel->setText(tr("Pairing initiated for %1. Keep your wireless device in pairing mode until it connects.").arg(pid));
+            statusLabel->setVisible(true);
+            if (refreshTimer != nullptr) {
+                pendingPairPid = pid;
+                remainingRefreshChecks = 2;
+                followUpRefreshIntervalMs = 4000;
+                refreshTimer->start(5000);
+            }
         }
     } catch (const libopenrazer::DBusException &e) {
-        if (refreshTimer != nullptr) {
-            refreshTimer->stop();
-        }
+        stopPendingRefresh();
         statusLabel->clear();
         statusLabel->setVisible(false);
         qWarning("Failed to initiate wireless pairing");
@@ -332,9 +511,7 @@ void PairingWidget::pairDevice()
 
 void PairingWidget::unpairPid(const QString &pid)
 {
-    if (refreshTimer != nullptr) {
-        refreshTimer->stop();
-    }
+    stopPendingRefresh();
 
     try {
         device->setHyperPollingUnpair(pid);
